@@ -23,27 +23,34 @@ typedef struct {
  * @brief Initialize DS3231 RTC
  * @return ESP_OK on success
  */
-esp_err_t ds3231_init(void);  // Changed from rtc_init
+esp_err_t ds3231_init(void);
 
 /**
  * @brief Get current time from RTC
  * @param time Pointer to time structure
  * @return ESP_OK on success
  */
-esp_err_t ds3231_get_time(rtc_time_t *time);  // Changed from rtc_get_time
+esp_err_t ds3231_get_time(rtc_time_t *time);
 
 /**
  * @brief Set RTC time
  * @param time Pointer to time structure
  * @return ESP_OK on success
  */
-esp_err_t ds3231_set_time(const rtc_time_t *time);  // Changed from rtc_set_time
+esp_err_t ds3231_set_time(const rtc_time_t *time);
 
 /**
  * @brief Get RTC temperature
  * @param temp_c Pointer to temperature in Celsius
  * @return ESP_OK on success
  */
-esp_err_t ds3231_get_temperature(float *temp_c);  // Changed from rtc_get_temperature
+esp_err_t ds3231_get_temperature(float *temp_c);
+
+/**
+ * @brief Force a temperature conversion
+ * @note Temperature is normally updated every 64 seconds automatically
+ * @return ESP_OK on success
+ */
+esp_err_t ds3231_force_temp_conversion(void);
 
 #endif // RTC_DS3231_H

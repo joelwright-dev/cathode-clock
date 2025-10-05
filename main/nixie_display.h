@@ -11,9 +11,12 @@
 #include "esp_err.h"
 
 // Display configuration
-#define NUM_NIXIE_DIGITS    6   // HH:MM:SS (4 large tubes)
+#define NUM_NIXIE_DIGITS    6   // HH:MM:SS (6 tubes)
 #define NUM_SEPARATOR_DOTS  4   // Separator dots (IN-6 tubes)
 #define TOTAL_CATHODES      64  // 2x HV5222 (32 outputs each)
+
+// RGB LED configuration
+#define NUM_RGB_LEDS        6
 
 // Brightness levels (0-255)
 #define BRIGHTNESS_MIN      0
@@ -30,9 +33,10 @@ esp_err_t nixie_display_init(void);
  * @brief Set time to display (24-hour format)
  * @param hour Hour (0-23)
  * @param minute Minute (0-59)
+ * @param second Second (0-59)
  * @return ESP_OK on success
  */
-esp_err_t nixie_display_set_time(uint8_t hour, uint8_t minute);
+esp_err_t nixie_display_set_time(uint8_t hour, uint8_t minute, uint8_t second);
 
 /**
  * @brief Set frequency to display (for radio mode)
@@ -42,11 +46,20 @@ esp_err_t nixie_display_set_time(uint8_t hour, uint8_t minute);
 esp_err_t nixie_display_set_frequency(float freq_mhz);
 
 /**
- * @brief Set custom digits
- * @param digits Array of 4 digits (0-9)
+ * @brief Set date to display (DD-MM-YY format)
+ * @param day Day (1-31)
+ * @param month Month (1-12)
+ * @param year Year (2000-2099)
  * @return ESP_OK on success
  */
-esp_err_t nixie_display_set_digits(const uint8_t digits[4]);
+esp_err_t nixie_display_set_date(uint8_t day, uint8_t month, uint16_t year);
+
+/**
+ * @brief Set custom digits
+ * @param digits Array of 6 digits (0-9)
+ * @return ESP_OK on success
+ */
+esp_err_t nixie_display_set_digits(const uint8_t digits[6]);
 
 /**
  * @brief Control separator dots visibility

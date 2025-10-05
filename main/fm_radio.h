@@ -30,7 +30,7 @@ esp_err_t fm_radio_power_off(void);
 
 /**
  * @brief Set radio frequency
- * @param freq_mhz Frequency in MHz (88.0 - 108.0)
+ * @param freq_mhz Frequency in MHz (87.5 - 108.0)
  * @return ESP_OK on success
  */
 esp_err_t fm_radio_set_frequency(float freq_mhz);
@@ -45,7 +45,7 @@ esp_err_t fm_radio_get_frequency(float *freq_mhz);
 /**
  * @brief Search for next station
  * @param search_up true for up, false for down
- * @return ESP_OK on success
+ * @return ESP_OK on success, ESP_ERR_NOT_FOUND if band limit reached
  */
 esp_err_t fm_radio_seek(bool search_up);
 
@@ -62,5 +62,11 @@ esp_err_t fm_radio_get_signal_strength(uint8_t *strength);
  * @return ESP_OK on success
  */
 esp_err_t fm_radio_set_mute(bool mute);
+
+/**
+ * @brief Check if current station is stereo
+ * @return true if stereo signal detected
+ */
+bool fm_radio_is_stereo(void);
 
 #endif // FM_RADIO_H

@@ -29,6 +29,14 @@ typedef enum {
 } app_state_t;
 
 typedef enum {
+    DISPLAY_MODE_TIME = 0,      // HH:MM:SS
+    DISPLAY_MODE_DATE,          // DD-MM-YY
+    DISPLAY_MODE_TEMP,          // __XX.XC (temperature in Celsius)
+    DISPLAY_MODE_RADIO,         // _XXX.X_ (FM frequency)
+    DISPLAY_MODE_MAX
+} display_mode_t;
+
+typedef enum {
     SETTING_NONE = 0,
     SETTING_RGB_COLOR,
     SETTING_ALARM,
@@ -42,22 +50,22 @@ typedef struct {
     app_state_t state;
     settings_mode_t setting_mode;
     switch_position_t audio_source;
+    display_mode_t display_mode;    // Current display mode
     uint8_t rgb_brightness;
     uint8_t rgb_pattern;
     uint8_t volume;
     float fm_frequency;
-    bool display_shows_radio;  // true = showing frequency, false = showing time
 } app_context_t;
 
 static app_context_t app_ctx = {
     .state = STATE_CLOCK,
     .setting_mode = SETTING_NONE,
     .audio_source = SWITCH_POS_OFF,
+    .display_mode = DISPLAY_MODE_TIME,
     .rgb_brightness = 128,
     .rgb_pattern = 1,
     .volume = 50,
-    .fm_frequency = 101.5,
-    .display_shows_radio = false
+    .fm_frequency = 101.5
 };
 
 // Task handles
@@ -92,12 +100,11 @@ static void input_event_handler(input_event_t event) {
 
         case INPUT_EVENT_ENC1_CW:
             if (app_ctx.setting_mode == SETTING_NONE) {
-                if (app_ctx.audio_source == SWITCH_POS_RADIO && app_ctx.display_shows_radio) {
+                if (app_ctx.display_mode == DISPLAY_MODE_RADIO) {
                     // Tune radio up
                     app_ctx.fm_frequency += 0.1;
                     if (app_ctx.fm_frequency > 108.0) app_ctx.fm_frequency = 88.0;
                     fm_radio_set_frequency(app_ctx.fm_frequency);
-                    nixie_display_set_frequency(app_ctx.fm_frequency);
                 } else {
                     // Volume up
                     if (app_ctx.volume < 100) app_ctx.volume++;
@@ -108,12 +115,11 @@ static void input_event_handler(input_event_t event) {
 
         case INPUT_EVENT_ENC1_CCW:
             if (app_ctx.setting_mode == SETTING_NONE) {
-                if (app_ctx.audio_source == SWITCH_POS_RADIO && app_ctx.display_shows_radio) {
+                if (app_ctx.display_mode == DISPLAY_MODE_RADIO) {
                     // Tune radio down
                     app_ctx.fm_frequency -= 0.1;
                     if (app_ctx.fm_frequency < 88.0) app_ctx.fm_frequency = 108.0;
                     fm_radio_set_frequency(app_ctx.fm_frequency);
-                    nixie_display_set_frequency(app_ctx.fm_frequency);
                 } else {
                     // Volume down
                     if (app_ctx.volume > 0) app_ctx.volume--;
@@ -123,11 +129,22 @@ static void input_event_handler(input_event_t event) {
             break;
 
         case INPUT_EVENT_ENC1_PRESS:
-            // Toggle between clock and radio frequency display (only in radio mode)
+            // Cycle through display modes
             if (app_ctx.audio_source == SWITCH_POS_RADIO) {
-                app_ctx.display_shows_radio = !app_ctx.display_shows_radio;
-                ESP_LOGI(TAG, "Display mode: %s", app_ctx.display_shows_radio ? "Radio" : "Clock");
+                // In radio mode: toggle between TIME and RADIO
+                if (app_ctx.display_mode == DISPLAY_MODE_RADIO) {
+                    app_ctx.display_mode = DISPLAY_MODE_TIME;
+                } else {
+                    app_ctx.display_mode = DISPLAY_MODE_RADIO;
+                }
+            } else {
+                // In clock mode: cycle through TIME -> DATE -> TEMP -> TIME
+                app_ctx.display_mode = (app_ctx.display_mode + 1) % DISPLAY_MODE_RADIO;
+                if (app_ctx.display_mode >= DISPLAY_MODE_RADIO) {
+                    app_ctx.display_mode = DISPLAY_MODE_TIME;
+                }
             }
+            ESP_LOGI(TAG, "Display mode: %d", app_ctx.display_mode);
             break;
 
         case INPUT_EVENT_ENC2_PRESS:
@@ -136,7 +153,7 @@ static void input_event_handler(input_event_t event) {
             ESP_LOGI(TAG, "Settings mode: %d", app_ctx.setting_mode);
             
             // Show setting number on leftmost digit
-            uint8_t digits[4] = {app_ctx.setting_mode, 0, 0, 0};
+            uint8_t digits[6] = {app_ctx.setting_mode, 0, 0, 0, 0, 0};
             if (app_ctx.setting_mode == SETTING_NONE) {
                 // Back to normal mode - will be updated by time sync task
             } else {
@@ -183,21 +200,70 @@ static void input_event_handler(input_event_t event) {
  */
 static void display_update_task(void *pvParameters) {
     rtc_time_t time;
+    float temperature;
     
     while (1) {
         if (app_ctx.setting_mode == SETTING_NONE) {
-            if (app_ctx.audio_source == SWITCH_POS_RADIO && app_ctx.display_shows_radio) {
-                // Show radio frequency
-                nixie_display_set_frequency(app_ctx.fm_frequency);
-            } else {
-                // Show time
-                if (ds3231_get_time(&time) == ESP_OK) {
-                    nixie_display_set_time(time.hour, time.minute);
-                    
-                    // Blink separator dots every second
-                    uint8_t dot_mask = (time.second % 2) ? 0x0F : 0x00;
-                    nixie_display_set_dots(dot_mask);
-                }
+            switch (app_ctx.display_mode) {
+                case DISPLAY_MODE_TIME:
+                    // Show time HH:MM:SS
+                    if (ds3231_get_time(&time) == ESP_OK) {
+                        nixie_display_set_time(time.hour, time.minute, time.second);
+                        
+                        // Blink separator dots every second
+                        uint8_t dot_mask = (time.second % 2) ? 0x0F : 0x00;
+                        nixie_display_set_dots(dot_mask);
+                    }
+                    break;
+                
+                case DISPLAY_MODE_DATE:
+                    // Show date DD-MM-YY
+                    if (ds3231_get_time(&time) == ESP_OK) {
+                        nixie_display_set_date(time.date, time.month, time.year);
+                        
+                        // Show dashes with dots (top dots)
+                        nixie_display_set_dots(0x05);  // Bits 0 and 2 (top dots)
+                    }
+                    break;
+                
+                case DISPLAY_MODE_TEMP:
+                    // Show temperature __XX.XC
+                    if (ds3231_get_temperature(&temperature) == ESP_OK) {
+                        // Convert to format: __XX.X_
+                        int16_t temp_int = (int16_t)(temperature * 10);
+                        bool is_negative = (temp_int < 0);
+                        if (is_negative) temp_int = -temp_int;
+                        
+                        uint8_t digits[6];
+                        digits[0] = 10;  // Blank
+                        
+                        // Show negative sign if needed
+                        if (is_negative) {
+                            digits[1] = 11;  // Could use a special segment for minus
+                        } else {
+                            digits[1] = 10;  // Blank
+                        }
+                        
+                        // Temperature digits
+                        digits[2] = (temp_int / 100) % 10;    // Tens
+                        digits[3] = (temp_int / 10) % 10;     // Ones
+                        digits[4] = temp_int % 10;            // Tenths
+                        digits[5] = 10;  // Blank (could show 'C' if you have symbol)
+                        
+                        nixie_display_set_digits(digits);
+                        
+                        // Decimal point between digits 3 and 4
+                        nixie_display_set_dots(0x08);  // Bit 3 (bottom of second pair)
+                    }
+                    break;
+                
+                case DISPLAY_MODE_RADIO:
+                    // Show radio frequency _XXX.X_
+                    nixie_display_set_frequency(app_ctx.fm_frequency);
+                    break;
+                
+                default:
+                    break;
             }
         }
         
