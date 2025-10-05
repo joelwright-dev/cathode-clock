@@ -14,7 +14,4 @@ idf_component_register(
         esp_driver_i2c
         esp_driver_rmt
         nvs_flash
-        bt
-    PRIV_REQUIRES
-        esp_hid
 )

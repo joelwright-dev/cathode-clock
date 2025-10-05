@@ -1,159 +1,122 @@
 /**
  * @file bluetooth_audio.c
- * @brief Bluetooth A2DP sink (audio receiver) implementation
+ * @brief External Bluetooth module control via UART (CSR8645/BK8000L compatible)
+ * 
+ * This driver controls an external Bluetooth Classic module that handles A2DP audio.
+ * The module outputs I2S audio which goes directly to the PCM5102A DAC.
+ * We only need to send UART commands to control pairing, connection, etc.
  */
 
 #include "bluetooth_audio.h"
-#include "audio_controller.h"
+#include "pin_config.h"
+#include "driver/uart.h"
+#include "driver/gpio.h"
 #include "esp_log.h"
-#include "esp_bt.h"
-#include "esp_bt_main.h"
-#include "esp_bt_device.h"
-#include "esp_gap_bt_api.h"
-#include "esp_a2dp_api.h"
-#include "esp_avrc_api.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
 #include <string.h>
 
-static const char *TAG = "BT";
+static const char *TAG = "BT_EXT";
+
+// UART configuration for BT module
+#define BT_UART_NUM         UART_NUM_1
+#define BT_UART_TX_PIN      17  // TX from ESP32 to BT module RX
+#define BT_UART_RX_PIN      18  // RX from BT module TX to ESP32
+#define BT_UART_BAUD        9600
+#define BT_UART_BUF_SIZE    1024
+
+// AT Commands for common BT modules (adjust for your specific module)
+// These work for BK8000L and similar modules
+#define BT_CMD_PAIR         "AT+CA\r\n"      // Enter pairing mode
+#define BT_CMD_DISCONNECT   "AT+CD\r\n"      // Disconnect
+#define BT_CMD_NEXT         "AT+CN\r\n"      // Next track
+#define BT_CMD_PREV         "AT+CP\r\n"      // Previous track
+#define BT_CMD_PLAY_PAUSE   "AT+MA\r\n"      // Play/Pause toggle
+#define BT_CMD_VOLUME_UP    "AT+CK\r\n"      // Volume up
+#define BT_CMD_VOLUME_DOWN  "AT+CL\r\n"      // Volume down
+#define BT_CMD_GET_STATUS   "AT+MO\r\n"      // Get connection status
+
+// For CSR8645, use these instead:
+// #define BT_CMD_PAIR         "PAIR\r\n"
+// #define BT_CMD_DISCONNECT   "DISCONNECT\r\n"
+// etc.
+
+// Response parsing
+#define BT_RESP_CONNECTED   "C1"      // Connected
+#define BT_RESP_DISCONNECTED "C0"     // Disconnected
+#define BT_RESP_PAIRING     "II"      // Pairing mode
 
 // Bluetooth state
 static struct {
     bool initialized;
     bool connected;
+    bool pairing_mode;
     char device_name[32];
-    esp_bd_addr_t remote_bda;
+    TaskHandle_t rx_task_handle;
 } bt_state = {
     .initialized = false,
-    .connected = false
+    .connected = false,
+    .pairing_mode = false,
+    .rx_task_handle = NULL
 };
 
 /**
- * @brief A2DP sink data callback (audio samples)
+ * @brief Send AT command to BT module
  */
-static void bt_a2d_sink_data_cb(const uint8_t *data, uint32_t len) {
-    // Forward audio data to I2S/DAC
-    audio_write_i2s(data, len);
-}
-
-/**
- * @brief A2DP callback for connection state changes
- */
-static void bt_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param) {
-    switch (event) {
-        case ESP_A2D_CONNECTION_STATE_EVT: {
-            esp_a2d_cb_param_t *a2d = (esp_a2d_cb_param_t *)param;
-            
-            if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
-                ESP_LOGI(TAG, "A2DP connected");
-                memcpy(bt_state.remote_bda, a2d->conn_stat.remote_bda, ESP_BD_ADDR_LEN);
-                bt_state.connected = true;
-                
-                // Start I2S for audio playback
-                audio_start_i2s();
-                
-            } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-                ESP_LOGI(TAG, "A2DP disconnected");
-                bt_state.connected = false;
-                
-                // Stop I2S
-                audio_stop_i2s();
-                
-                // Make discoverable again
-                bluetooth_start_discovery();
-            }
-            break;
-        }
-        
-        case ESP_A2D_AUDIO_STATE_EVT: {
-            esp_a2d_cb_param_t *a2d = (esp_a2d_cb_param_t *)param;
-            
-            if (a2d->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED) {
-                ESP_LOGI(TAG, "A2DP audio started");
-            } else if (a2d->audio_stat.state == ESP_A2D_AUDIO_STATE_STOPPED) {
-                ESP_LOGI(TAG, "A2DP audio stopped");
-            }
-            break;
-        }
-        
-        case ESP_A2D_AUDIO_CFG_EVT: {
-            ESP_LOGI(TAG, "A2DP audio config received");
-            // Note: Audio configuration details available in param->audio_cfg
-            break;
-        }
-        
-        default:
-            ESP_LOGD(TAG, "A2DP event: %d", event);
-            break;
+static esp_err_t bt_send_command(const char *cmd) {
+    int len = strlen(cmd);
+    int written = uart_write_bytes(BT_UART_NUM, cmd, len);
+    
+    if (written != len) {
+        ESP_LOGE(TAG, "Failed to send command: %s", cmd);
+        return ESP_FAIL;
     }
+    
+    ESP_LOGD(TAG, "Sent command: %s", cmd);
+    return ESP_OK;
 }
 
 /**
- * @brief AVRC controller callback
+ * @brief Parse responses from BT module
  */
-static void bt_avrc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param) {
-    switch (event) {
-        case ESP_AVRC_CT_CONNECTION_STATE_EVT: {
-            if (param->conn_stat.connected) {
-                ESP_LOGI(TAG, "AVRC connected");
-            } else {
-                ESP_LOGI(TAG, "AVRC disconnected");
-            }
-            break;
+static void parse_bt_response(const char *resp, size_t len) {
+    ESP_LOGD(TAG, "BT Response: %.*s", len, resp);
+    
+    // Check for connection status changes
+    if (strstr(resp, BT_RESP_CONNECTED) != NULL) {
+        if (!bt_state.connected) {
+            ESP_LOGI(TAG, "Bluetooth connected");
+            bt_state.connected = true;
+            bt_state.pairing_mode = false;
         }
-        
-        case ESP_AVRC_CT_PASSTHROUGH_RSP_EVT: {
-            ESP_LOGI(TAG, "AVRC passthrough response: key_code=%d, key_state=%d",
-                     param->psth_rsp.key_code, param->psth_rsp.key_state);
-            break;
+    } else if (strstr(resp, BT_RESP_DISCONNECTED) != NULL) {
+        if (bt_state.connected) {
+            ESP_LOGI(TAG, "Bluetooth disconnected");
+            bt_state.connected = false;
         }
-        
-        case ESP_AVRC_CT_METADATA_RSP_EVT: {
-            ESP_LOGI(TAG, "AVRC metadata received");
-            break;
-        }
-        
-        case ESP_AVRC_CT_CHANGE_NOTIFY_EVT: {
-            ESP_LOGI(TAG, "AVRC change notify: event_id=%d", 
-                     param->change_ntf.event_id);
-            break;
-        }
-        
-        default:
-            ESP_LOGD(TAG, "AVRC event: %d", event);
-            break;
+    } else if (strstr(resp, BT_RESP_PAIRING) != NULL) {
+        ESP_LOGI(TAG, "Bluetooth in pairing mode");
+        bt_state.pairing_mode = true;
     }
+    
+    // Add more response parsing as needed for your specific module
 }
 
 /**
- * @brief GAP callback for device discovery
+ * @brief UART receive task
  */
-static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param) {
-    switch (event) {
-        case ESP_BT_GAP_AUTH_CMPL_EVT: {
-            if (param->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS) {
-                ESP_LOGI(TAG, "Authentication success: %s", param->auth_cmpl.device_name);
-            } else {
-                ESP_LOGE(TAG, "Authentication failed, status: %d", param->auth_cmpl.stat);
-            }
-            break;
-        }
+static void bt_uart_rx_task(void *pvParameters) {
+    uint8_t data[BT_UART_BUF_SIZE];
+    
+    while (1) {
+        int len = uart_read_bytes(BT_UART_NUM, data, BT_UART_BUF_SIZE - 1, 
+                                  pdMS_TO_TICKS(100));
         
-        case ESP_BT_GAP_PIN_REQ_EVT: {
-            ESP_LOGI(TAG, "PIN code request");
-            // Auto-accept with PIN 0000
-            esp_bt_pin_code_t pin_code = {'0', '0', '0', '0'};
-            esp_bt_gap_pin_reply(param->pin_req.bda, true, 4, pin_code);
-            break;
+        if (len > 0) {
+            data[len] = '\0';  // Null terminate
+            parse_bt_response((char *)data, len);
         }
-        
-        case ESP_BT_GAP_MODE_CHG_EVT: {
-            ESP_LOGI(TAG, "GAP mode changed to: %d", param->mode_chg.mode);
-            break;
-        }
-        
-        default:
-            ESP_LOGD(TAG, "GAP event: %d", event);
-            break;
     }
 }
 
@@ -163,80 +126,54 @@ esp_err_t bluetooth_audio_init(const char *device_name) {
         return ESP_OK;
     }
     
-    ESP_LOGI(TAG, "Initializing Bluetooth A2DP sink: %s", device_name);
+    ESP_LOGI(TAG, "Initializing external Bluetooth module: %s", device_name);
     
     // Store device name
     strncpy(bt_state.device_name, device_name, sizeof(bt_state.device_name) - 1);
     
-    // Release classic BT memory (we only need classic BT, not BLE)
-    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
+    // Configure UART for BT module communication
+    uart_config_t uart_config = {
+        .baud_rate = BT_UART_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
     
-    // Initialize BT controller
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    esp_err_t ret = esp_bt_controller_init(&bt_cfg);
+    esp_err_t ret = uart_param_config(BT_UART_NUM, &uart_config);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "BT controller init failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "UART param config failed: %s", esp_err_to_name(ret));
         return ret;
     }
     
-    // Enable BT controller in classic BT mode
-    ret = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
+    ret = uart_set_pin(BT_UART_NUM, BT_UART_TX_PIN, BT_UART_RX_PIN, 
+                       UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "BT controller enable failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "UART set pin failed: %s", esp_err_to_name(ret));
         return ret;
     }
     
-    // Initialize Bluedroid stack
-    ret = esp_bluedroid_init();
+    ret = uart_driver_install(BT_UART_NUM, BT_UART_BUF_SIZE, 
+                             BT_UART_BUF_SIZE, 0, NULL, 0);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Bluedroid init failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "UART driver install failed: %s", esp_err_to_name(ret));
         return ret;
     }
     
-    ret = esp_bluedroid_enable();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Bluedroid enable failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
+    // Give BT module time to boot
+    vTaskDelay(pdMS_TO_TICKS(1000));
     
-    // Set device name
-    esp_bt_gap_set_device_name(device_name);
-    
-    // Register GAP callback
-    esp_bt_gap_register_callback(bt_gap_cb);
-    
-    // Set discoverable and connectable mode
-    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-    
-    // Initialize AVRCP controller
-    esp_avrc_ct_init();
-    esp_avrc_ct_register_callback(bt_avrc_ct_cb);
-    
-    // Initialize A2DP sink
-    esp_a2d_register_callback(bt_a2d_cb);
-    esp_a2d_sink_register_data_callback(bt_a2d_sink_data_cb);
-    esp_a2d_sink_init();
-    
-    // Set default parameters for legacy pairing (SSP)
-    esp_bt_sp_param_t param_type = ESP_BT_SP_IOCAP_MODE;
-    esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE;  // No input/output capability
-    esp_bt_gap_set_security_param(param_type, &iocap, sizeof(uint8_t));
-    
-    // Auto-accept all pairing requests
-    esp_bt_pin_type_t pin_type = ESP_BT_PIN_TYPE_FIXED;
-    esp_bt_pin_code_t pin_code = {'0', '0', '0', '0'};
-    esp_bt_gap_set_pin(pin_type, 4, pin_code);
+    // Create UART RX task
+    xTaskCreate(bt_uart_rx_task, "bt_uart_rx", 4096, NULL, 5, 
+                &bt_state.rx_task_handle);
     
     bt_state.initialized = true;
     
-    ESP_LOGI(TAG, "Bluetooth initialized successfully");
-    ESP_LOGI(TAG, "Device name: %s", device_name);
+    // Query initial status
+    bt_send_command(BT_CMD_GET_STATUS);
     
-    // Get and print BT MAC address
-    const uint8_t *bda = esp_bt_dev_get_address();
-    ESP_LOGI(TAG, "BT MAC: %02x:%02x:%02x:%02x:%02x:%02x",
-             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
-    
+    ESP_LOGI(TAG, "External Bluetooth module initialized");
     return ESP_OK;
 }
 
@@ -245,27 +182,81 @@ bool bluetooth_is_connected(void) {
 }
 
 esp_err_t bluetooth_start_discovery(void) {
-    ESP_LOGI(TAG, "Starting discovery mode");
+    ESP_LOGI(TAG, "Starting Bluetooth pairing mode");
     
-    // Set to discoverable and connectable
-    esp_err_t ret = esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Set scan mode failed: %s", esp_err_to_name(ret));
-        return ret;
+    if (!bt_state.initialized) {
+        return ESP_ERR_INVALID_STATE;
     }
+    
+    return bt_send_command(BT_CMD_PAIR);
+}
+
+esp_err_t bluetooth_stop_discovery(void) {
+    ESP_LOGI(TAG, "Stopping Bluetooth discovery");
+    
+    if (!bt_state.initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    
+    // Most modules don't have explicit "stop discovery" 
+    // They auto-exit pairing mode after timeout or connection
+    bt_state.pairing_mode = false;
     
     return ESP_OK;
 }
 
-esp_err_t bluetooth_stop_discovery(void) {
-    ESP_LOGI(TAG, "Stopping discovery mode");
+esp_err_t bluetooth_disconnect(void) {
+    ESP_LOGI(TAG, "Disconnecting Bluetooth");
     
-    // Set to connectable but not discoverable
-    esp_err_t ret = esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Set scan mode failed: %s", esp_err_to_name(ret));
-        return ret;
+    if (!bt_state.initialized) {
+        return ESP_ERR_INVALID_STATE;
     }
     
-    return ESP_OK;
+    return bt_send_command(BT_CMD_DISCONNECT);
+}
+
+esp_err_t bluetooth_play_pause(void) {
+    ESP_LOGI(TAG, "Play/Pause");
+    
+    if (!bt_state.initialized || !bt_state.connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    
+    return bt_send_command(BT_CMD_PLAY_PAUSE);
+}
+
+esp_err_t bluetooth_next_track(void) {
+    ESP_LOGI(TAG, "Next track");
+    
+    if (!bt_state.initialized || !bt_state.connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    
+    return bt_send_command(BT_CMD_NEXT);
+}
+
+esp_err_t bluetooth_prev_track(void) {
+    ESP_LOGI(TAG, "Previous track");
+    
+    if (!bt_state.initialized || !bt_state.connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    
+    return bt_send_command(BT_CMD_PREV);
+}
+
+esp_err_t bluetooth_volume_up(void) {
+    if (!bt_state.initialized || !bt_state.connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    
+    return bt_send_command(BT_CMD_VOLUME_UP);
+}
+
+esp_err_t bluetooth_volume_down(void) {
+    if (!bt_state.initialized || !bt_state.connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    
+    return bt_send_command(BT_CMD_VOLUME_DOWN);
 }
